@@ -1,0 +1,411 @@
+/* USER CODE BEGIN Header */
+/**
+  ******************************************************************************
+  * @file           : main.c
+  * @brief          : STM32F411 IoT Dashboard with ESP-01 WiFi Module
+  * @description    : DHT22, BME280, BH1750, Trimmer sensors with web server
+  ******************************************************************************
+  * Hardware Connections:
+  * - I2C3: PB8(SDA), PA8(SCL) - BME280(0x76), BH1750(0x23)
+  * - DHT22: PC13
+  * - TRIMMER: PA5 (ADC1_IN5)
+  * - ESP-01: PA2(TX), PA3(RX) - USART2 @ 115200bps
+  * - SD Card: PA7(MOSI), PA6(MISO), PA5(SCK), PA4(CS) - SPI1
+  ******************************************************************************
+  */
+/* USER CODE END Header */
+
+#include "main.h"
+#include "fatfs.h"
+#include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+/* Private variables */
+I2C_HandleTypeDef hi2c3;
+SPI_HandleTypeDef hspi1;
+UART_HandleTypeDef huart2;
+ADC_HandleTypeDef hadc1;
+
+/* Sensor variables */
+float tempC_DHT = 0.0f;
+float tempF_DHT = 0.0f;
+float humidity = 0.0f;
+float tempC_BME = 0.0f;
+float tempF_BME = 0.0f;
+float pressure = 0.0f;
+uint16_t potValue = 0;
+float lux = 0.0f;
+
+/* BME280 I2C Address */
+#define BME280_ADDR 0x76 << 1  // 0xEC
+/* BH1750 I2C Address */
+#define BH1750_ADDR 0x23 << 1  // 0x46
+
+/* Function prototypes */
+void SystemClock_Config(void);
+static void MX_GPIO_Init(void);
+static void MX_I2C3_Init(void);
+static void MX_USART2_UART_Init(void);
+static void MX_ADC1_Init(void);
+static void MX_SPI1_Init(void);
+
+/* Sensor functions */
+void DHT22_Read(void);
+void BME280_Init(void);
+void BME280_Read(void);
+void BH1750_Init(void);
+void BH1750_Read(void);
+void ReadTrimmer(void);
+
+/* WiFi ESP-01 functions */
+void ESP01_Init(void);
+void ESP01_SendCommand(char* cmd);
+uint8_t ESP01_WaitResponse(char* expected, uint32_t timeout);
+void ESP01_StartServer(void);
+void ESP01_HandleClient(void);
+
+/* HTTP Server functions */
+void SendHTMLPage(void);
+void SendXMLData(void);
+
+/* Utility functions */
+void delay_us(uint32_t us);
+
+/* USER CODE BEGIN PFP */
+
+/* ============================================
+ * DHT22 Sensor Functions
+ * ============================================ */
+void DHT22_Read(void) {
+    uint8_t data[5] = {0};
+    uint32_t timeout;
+    
+    // Start signal
+    GPIO_InitTypeDef GPIO_InitStruct = {0};
+    GPIO_InitStruct.Pin = GPIO_PIN_13;
+    GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+    GPIO_InitStruct.Pull = GPIO_NOPULL;
+    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+    HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
+    
+    HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_RESET);
+    HAL_Delay(18);
+    HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_SET);
+    delay_us(30);
+    
+    // Switch to input
+    GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+    GPIO_InitStruct.Pull = GPIO_PULLUP;
+    HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
+    
+    // Wait for response
+    timeout = 1000;
+    while(HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_13) == GPIO_PIN_SET && timeout--) delay_us(1);
+    if(timeout == 0) return;
+    
+    timeout = 1000;
+    while(HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_13) == GPIO_PIN_RESET && timeout--) delay_us(1);
+    if(timeout == 0) return;
+    
+    timeout = 1000;
+    while(HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_13) == GPIO_PIN_SET && timeout--) delay_us(1);
+    if(timeout == 0) return;
+    
+    // Read 40 bits
+    for(int i = 0; i < 40; i++) {
+        timeout = 1000;
+        while(HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_13) == GPIO_PIN_RESET && timeout--) delay_us(1);
+        
+        delay_us(40);
+        
+        if(HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_13) == GPIO_PIN_SET) {
+            data[i/8] |= (1 << (7-(i%8)));
+        }
+        
+        timeout = 1000;
+        while(HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_13) == GPIO_PIN_SET && timeout--) delay_us(1);
+    }
+    
+    // Verify checksum
+    if(data[4] == ((data[0] + data[1] + data[2] + data[3]) & 0xFF)) {
+        humidity = ((data[0] << 8) | data[1]) / 10.0f;
+        tempC_DHT = (((data[2] & 0x7F) << 8) | data[3]) / 10.0f;
+        if(data[2] & 0x80) tempC_DHT = -tempC_DHT;
+        tempF_DHT = tempC_DHT * 9.0f / 5.0f + 32.0f;
+    }
+}
+
+/* ============================================
+ * BME280 Sensor Functions
+ * ============================================ */
+void BME280_Init(void) {
+    uint8_t cmd[2];
+    
+    // Soft reset
+    cmd[0] = 0xE0;
+    cmd[1] = 0xB6;
+    HAL_I2C_Master_Transmit(&hi2c3, BME280_ADDR, cmd, 2, 100);
+    HAL_Delay(10);
+    
+    // Config: standby 0.5ms, filter off
+    cmd[0] = 0xF5;
+    cmd[1] = 0x00;
+    HAL_I2C_Master_Transmit(&hi2c3, BME280_ADDR, cmd, 2, 100);
+    
+    // Ctrl_meas: normal mode, temp oversampling x1, press x1
+    cmd[0] = 0xF4;
+    cmd[1] = 0x27;
+    HAL_I2C_Master_Transmit(&hi2c3, BME280_ADDR, cmd, 2, 100);
+}
+
+void BME280_Read(void) {
+    uint8_t data[8];
+    uint8_t reg = 0xF7;
+    
+    // Read pressure and temperature (0xF7-0xFE)
+    HAL_I2C_Master_Transmit(&hi2c3, BME280_ADDR, &reg, 1, 100);
+    HAL_I2C_Master_Receive(&hi2c3, BME280_ADDR, data, 6, 100);
+    
+    // Parse raw data (simplified - no calibration)
+    int32_t press_raw = (data[0] << 12) | (data[1] << 4) | (data[2] >> 4);
+    int32_t temp_raw = (data[3] << 12) | (data[4] << 4) | (data[5] >> 4);
+    
+    // Simplified conversion (actual BME280 needs calibration data)
+    tempC_BME = temp_raw / 5120.0f - 10.0f;
+    tempF_BME = tempC_BME * 9.0f / 5.0f + 32.0f;
+    pressure = press_raw / 256.0f;
+}
+
+/* ============================================
+ * BH1750 Light Sensor Functions
+ * ============================================ */
+void BH1750_Init(void) {
+    uint8_t cmd = 0x01; // Power on
+    HAL_I2C_Master_Transmit(&hi2c3, BH1750_ADDR, &cmd, 1, 100);
+    HAL_Delay(10);
+    
+    cmd = 0x10; // Continuous H-Resolution Mode
+    HAL_I2C_Master_Transmit(&hi2c3, BH1750_ADDR, &cmd, 1, 100);
+    HAL_Delay(180);
+}
+
+void BH1750_Read(void) {
+    uint8_t data[2];
+    
+    if(HAL_I2C_Master_Receive(&hi2c3, BH1750_ADDR, data, 2, 100) == HAL_OK) {
+        uint16_t raw = (data[0] << 8) | data[1];
+        lux = raw / 1.2f;
+    }
+}
+
+/* ============================================
+ * Trimmer (Potentiometer) ADC Read
+ * ============================================ */
+void ReadTrimmer(void) {
+    HAL_ADC_Start(&hadc1);
+    if(HAL_ADC_PollForConversion(&hadc1, 100) == HAL_OK) {
+        potValue = HAL_ADC_GetValue(&hadc1);
+    }
+    HAL_ADC_Stop(&hadc1);
+}
+
+/* ============================================
+ * ESP-01 WiFi Module Functions
+ * ============================================ */
+char esp_buffer[2048];
+uint16_t esp_index = 0;
+
+void ESP01_SendCommand(char* cmd) {
+    HAL_UART_Transmit(&huart2, (uint8_t*)cmd, strlen(cmd), 1000);
+    HAL_UART_Transmit(&huart2, (uint8_t*)"\r\n", 2, 100);
+}
+
+uint8_t ESP01_WaitResponse(char* expected, uint32_t timeout) {
+    uint32_t start = HAL_GetTick();
+    esp_index = 0;
+    memset(esp_buffer, 0, sizeof(esp_buffer));
+    
+    while((HAL_GetTick() - start) < timeout) {
+        if(HAL_UART_Receive(&huart2, (uint8_t*)&esp_buffer[esp_index], 1, 10) == HAL_OK) {
+            esp_index++;
+            if(strstr(esp_buffer, expected) != NULL) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+void ESP01_Init(void) {
+    HAL_Delay(2000);
+    
+    // Test AT
+    ESP01_SendCommand("AT");
+    ESP01_WaitResponse("OK", 1000);
+    
+    // Set WiFi mode to Station
+    ESP01_SendCommand("AT+CWMODE=1");
+    ESP01_WaitResponse("OK", 1000);
+    
+    // Connect to WiFi
+    char wifi_cmd[100];
+    sprintf(wifi_cmd, "AT+CWJAP=\"WeVO_2.4G\",\"WEVO8358\"");
+    ESP01_SendCommand(wifi_cmd);
+    ESP01_WaitResponse("OK", 10000);
+    
+    // Enable multiple connections
+    ESP01_SendCommand("AT+CIPMUX=1");
+    ESP01_WaitResponse("OK", 1000);
+    
+    // Start server on port 80
+    ESP01_SendCommand("AT+CIPSERVER=1,80");
+    ESP01_WaitResponse("OK", 1000);
+}
+
+/* ============================================
+ * HTTP Server Functions
+ * ============================================ */
+void SendHTMLPage(void) {
+    FIL file;
+    char buffer[512];
+    UINT bytesRead;
+    char send_cmd[32];
+    
+    if(f_open(&file, "index.html", FA_READ) == FR_OK) {
+        uint32_t fileSize = f_size(&file);
+        
+        // Send HTTP header
+        sprintf(send_cmd, "AT+CIPSEND=0,%d", fileSize + 100);
+        ESP01_SendCommand(send_cmd);
+        HAL_Delay(50);
+        
+        char header[] = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=UTF-8\r\nConnection: close\r\n\r\n";
+        HAL_UART_Transmit(&huart2, (uint8_t*)header, strlen(header), 1000);
+        
+        // Send file content
+        while(f_read(&file, buffer, sizeof(buffer), &bytesRead) == FR_OK && bytesRead > 0) {
+            HAL_UART_Transmit(&huart2, (uint8_t*)buffer, bytesRead, 2000);
+        }
+        
+        f_close(&file);
+    }
+    
+    // Close connection
+    ESP01_SendCommand("AT+CIPCLOSE=0");
+}
+
+void SendXMLData(void) {
+    char xml[512];
+    char send_cmd[32];
+    
+    // Read all sensors
+    DHT22_Read();
+    BME280_Read();
+    BH1750_Read();
+    ReadTrimmer();
+    
+    // Build XML
+    sprintf(xml, 
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: text/xml; charset=UTF-8\r\n"
+        "Cache-Control: no-cache\r\n"
+        "Access-Control-Allow-Origin: *\r\n\r\n"
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n"
+        "<inputs>\r\n"
+        "<reading>%.2f</reading>\r\n"  // DHT temp C
+        "<reading>%.2f</reading>\r\n"  // DHT temp F
+        "<reading>%.2f</reading>\r\n"  // Humidity
+        "<reading>%.2f</reading>\r\n"  // BME temp C
+        "<reading>%.2f</reading>\r\n"  // BME temp F
+        "<reading>%.2f</reading>\r\n"  // Pressure
+        "<reading>%d</reading>\r\n"    // Pot value
+        "<reading>%.2f</reading>\r\n"  // Lux
+        "</inputs>",
+        tempC_DHT, tempF_DHT, humidity,
+        tempC_BME, tempF_BME, pressure,
+        potValue, lux
+    );
+    
+    // Send XML
+    sprintf(send_cmd, "AT+CIPSEND=0,%d", strlen(xml));
+    ESP01_SendCommand(send_cmd);
+    HAL_Delay(50);
+    HAL_UART_Transmit(&huart2, (uint8_t*)xml, strlen(xml), 2000);
+    
+    // Close connection
+    HAL_Delay(100);
+    ESP01_SendCommand("AT+CIPCLOSE=0");
+}
+
+void ESP01_HandleClient(void) {
+    if(HAL_UART_Receive(&huart2, (uint8_t*)&esp_buffer[esp_index], 1, 10) == HAL_OK) {
+        esp_index++;
+        
+        // Check for incoming connection
+        if(strstr(esp_buffer, "+IPD") != NULL) {
+            if(strstr(esp_buffer, "update_readings") != NULL) {
+                SendXMLData();
+            } else if(strstr(esp_buffer, "GET") != NULL) {
+                SendHTMLPage();
+            }
+            
+            // Clear buffer
+            esp_index = 0;
+            memset(esp_buffer, 0, sizeof(esp_buffer));
+        }
+        
+        // Prevent buffer overflow
+        if(esp_index >= sizeof(esp_buffer) - 1) {
+            esp_index = 0;
+            memset(esp_buffer, 0, sizeof(esp_buffer));
+        }
+    }
+}
+
+/* ============================================
+ * Utility Functions
+ * ============================================ */
+void delay_us(uint32_t us) {
+    uint32_t start = DWT->CYCCNT;
+    uint32_t cycles = us * (SystemCoreClock / 1000000);
+    while((DWT->CYCCNT - start) < cycles);
+}
+
+/* ============================================
+ * Main Function
+ * ============================================ */
+int main(void) {
+    /* MCU Configuration */
+    HAL_Init();
+    SystemClock_Config();
+    
+    /* Enable DWT for microsecond delays */
+    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+    DWT->CYCCNT = 0;
+    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+    
+    /* Initialize peripherals */
+    MX_GPIO_Init();
+    MX_I2C3_Init();
+    MX_USART2_UART_Init();
+    MX_ADC1_Init();
+    MX_SPI1_Init();
+    MX_FATFS_Init();
+    
+    HAL_Delay(1000);
+    
+    /* Initialize sensors */
+    BME280_Init();
+    BH1750_Init();
+    
+    /* Initialize WiFi module */
+    ESP01_Init();
+    
+    /* Main loop */
+    while (1) {
+        ESP01_HandleClient();
+        HAL_Delay(10);
+    }
+}
+
